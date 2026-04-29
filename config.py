@@ -5,7 +5,8 @@
 """
 
 import os
-from datetime import datetime
+import secrets
+from datetime import datetime, timezone
 
 # ==================== 系统基础配置 ====================
 # 系统名称
@@ -283,18 +284,48 @@ LOG_CONFIG = {
     "backup_count": 5
 }
 
+# ==================== 安全配置 ====================
+SECURITY_CONFIG = {
+    # 密码哈希配置
+    "password_hash": {
+        # 使用bcrypt需要安装: pip install bcrypt
+        # 如果bcrypt不可用，则使用PBKDF2+HMAC+SHA256
+        "use_bcrypt": True,
+        "pbkdf2_iterations": 600000,
+        "salt_bytes": 16,
+        "hash_name": "sha256",
+    },
+    
+    # 时间配置
+    "timezone": {
+        # 统一使用UTC时间，避免时区问题
+        "use_utc": True,
+        "default_tz": timezone.utc
+    },
+    
+    # 会话清理配置
+    "session_cleanup": {
+        # 清理间隔（秒），默认每小时清理一次
+        "interval_seconds": 3600,
+        # 清理过期会话的比例阈值（超过时强制清理）
+        "expired_ratio_threshold": 0.5
+    }
+}
+
 # ==================== 用户数据配置 ====================
 USER_CONFIG = {
     # 用户数据文件
     "data_file": os.path.join(MODEL_DIR, "users.json"),
-    # 默认管理员账户
+    # 默认管理员账户（密码从环境变量读取，或首次启动强制修改）
     "default_admin": {
-        "username": "admin",
-        "password": "admin123",  # 实际使用时应加密存储
-        "email": "admin@example.com",
+        "username": os.environ.get("TEXT_SUMMARIZER_ADMIN_USER", "admin"),
+        "password": os.environ.get("TEXT_SUMMARIZER_ADMIN_PASSWORD", None),
+        "email": os.environ.get("TEXT_SUMMARIZER_ADMIN_EMAIL", "admin@example.com"),
         "role": "admin",
-        "created_at": datetime.now().isoformat()
-    }
+        "created_at": None  # 运行时设置
+    },
+    # 首次启动强制修改管理员密码
+    "force_change_admin_password_on_first_run": True
 }
 
 # ==================== 界面配置 ====================

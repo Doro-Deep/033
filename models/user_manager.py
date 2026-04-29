@@ -2,22 +2,94 @@
 """
 智能文本摘要与关键词提取系统 - 用户管理模块
 实现用户模型、角色管理、权限控制和用户认证功能
+
+安全改进:
+1. 使用随机盐或bcrypt进行密码哈希（替代固定盐）
+2. 统一使用UTC时间处理会话过期
+3. 从环境变量读取管理员密码，首次启动强制修改
+4. 添加过期会话清理机制
 """
 
 import os
 import json
 import hashlib
+import hmac
+import secrets
+import base64
 import uuid
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Set, Any
+import threading
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Set, Any, Callable
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from collections import defaultdict
 
+# 尝试导入bcrypt
+try:
+    import bcrypt
+    BCRYPT_AVAILABLE = True
+except ImportError:
+    BCRYPT_AVAILABLE = False
+    print("警告: bcrypt库未安装，将使用PBKDF2作为备用密码哈希方法")
+
 # 导入配置
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import AUTH_CONFIG, USER_CONFIG
+from config import AUTH_CONFIG, USER_CONFIG, SECURITY_CONFIG
+
+
+# 密码哈希前缀，用于区分不同的哈希方法
+PREFIX_BCRYPT = "$2b$"
+PREFIX_PBKDF2 = "$pbkdf2$"
+
+
+# ==================== UTC时间工具函数 ====================
+def get_utc_now() -> datetime:
+    """
+    获取当前UTC时间
+    
+    Returns:
+        带UTC时区信息的datetime对象
+    """
+    if SECURITY_CONFIG["timezone"]["use_utc"]:
+        return datetime.now(timezone.utc)
+    else:
+        return datetime.now()
+
+
+def datetime_to_iso(dt: datetime) -> str:
+    """
+    将datetime转换为ISO格式字符串（带时区信息）
+    
+    Args:
+        dt: datetime对象
+        
+    Returns:
+        ISO格式字符串
+    """
+    return dt.isoformat()
+
+
+def iso_to_datetime(iso_str: str) -> datetime:
+    """
+    将ISO格式字符串转换为datetime对象
+    
+    Args:
+        iso_str: ISO格式字符串
+        
+    Returns:
+        datetime对象
+    """
+    # 尝试解析带时区的格式
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        # 如果没有时区信息且配置使用UTC，则假设是UTC时间
+        if dt.tzinfo is None and SECURITY_CONFIG["timezone"]["use_utc"]:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except:
+        # 回退到旧格式
+        return datetime.fromisoformat(iso_str)
 
 
 class Role(str, Enum):
@@ -44,6 +116,7 @@ class User:
     created_at: str = ""
     last_login: str = ""
     is_active: bool = True
+    force_password_change: bool = False  # 是否需要强制修改密码（首次登录或使用默认密码）
     permissions: List[str] = field(default_factory=list)
     settings: Dict[str, Any] = field(default_factory=dict)
     
@@ -57,7 +130,11 @@ class User:
     def from_dict(cls, data: Dict[str, Any]) -> 'User':
         """
         从字典创建用户对象
+        处理向后兼容（旧数据没有force_password_change字段）
         """
+        # 处理向后兼容：如果数据中没有force_password_change字段，默认设为False
+        if 'force_password_change' not in data:
+            data['force_password_change'] = False
         return cls(**data)
 
 
@@ -77,12 +154,22 @@ class Session:
     
     def is_expired(self) -> bool:
         """
-        检查会话是否过期
+        检查会话是否过期（使用UTC时间）
+        
+        Returns:
+            会话是否过期
         """
         try:
-            expires_at = datetime.fromisoformat(self.expires_at)
-            return datetime.now() > expires_at
-        except:
+            expires_at = iso_to_datetime(self.expires_at)
+            now = get_utc_now()
+            
+            # 确保两个时间都有时区信息
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            
+            return now > expires_at
+        except Exception as e:
+            print(f"检查会话过期时出错: {e}")
             return True
 
 
@@ -248,14 +335,25 @@ class UserManager:
     """
     用户管理器类
     管理用户注册、登录、权限验证等功能
+    
+    安全改进:
+    1. 添加过期会话清理机制
+    2. 支持定期清理和按需清理
     """
     
-    def __init__(self, data_file: str = None):
+    # 类级别的共享清理状态（用于Streamlit等多实例场景）
+    _shared_cleanup_state = {
+        "last_cleanup_time": None,
+        "lock": threading.Lock()
+    }
+    
+    def __init__(self, data_file: str = None, enable_cleanup: bool = True):
         """
         初始化用户管理器
         
         Args:
             data_file: 用户数据文件路径
+            enable_cleanup: 是否启用会话清理
         """
         if data_file is None:
             self.data_file = USER_CONFIG["data_file"]
@@ -272,30 +370,216 @@ class UserManager:
         # 会话管理
         self._sessions: Dict[str, Session] = {}
         
+        # 清理配置
+        self._enable_cleanup = enable_cleanup
+        self._cleanup_interval = SECURITY_CONFIG["session_cleanup"]["interval_seconds"]
+        self._expired_ratio_threshold = SECURITY_CONFIG["session_cleanup"]["expired_ratio_threshold"]
+        
         # 加载用户数据
         self._load_users()
         
         # 初始化默认管理员
         self._init_default_admin()
+        
+        # 启动时执行一次清理（如果启用）
+        if self._enable_cleanup:
+            self._cleanup_expired_sessions_if_needed()
+    
+    def _cleanup_expired_sessions(self) -> int:
+        """
+        清理过期会话
+        
+        Returns:
+            清理的会话数量
+        """
+        if not self._sessions:
+            return 0
+        
+        expired_count = 0
+        session_ids_to_remove = []
+        
+        # 找出所有过期的会话
+        for session_id, session in self._sessions.items():
+            if session.is_expired():
+                session_ids_to_remove.append(session_id)
+                expired_count += 1
+        
+        # 移除过期会话
+        for session_id in session_ids_to_remove:
+            del self._sessions[session_id]
+        
+        # 保存更改（如果有移除）
+        if expired_count > 0:
+            self._save_users()
+            print(f"已清理 {expired_count} 个过期会话")
+        
+        return expired_count
+    
+    def _cleanup_expired_sessions_if_needed(self) -> int:
+        """
+        检查是否需要清理过期会话，并在需要时执行清理
+        
+        清理触发条件:
+        1. 距离上次清理超过清理间隔
+        2. 过期会话比例超过阈值
+        
+        Returns:
+            清理的会话数量
+        """
+        if not self._enable_cleanup:
+            return 0
+        
+        now = get_utc_now()
+        cleanup_state = UserManager._shared_cleanup_state
+        
+        # 使用锁确保线程安全
+        with cleanup_state["lock"]:
+            # 检查是否需要清理（基于时间间隔）
+            last_cleanup = cleanup_state["last_cleanup_time"]
+            should_cleanup = False
+            
+            if last_cleanup is None:
+                should_cleanup = True
+            else:
+                # 转换时间格式进行比较
+                try:
+                    if isinstance(last_cleanup, str):
+                        last_cleanup_dt = iso_to_datetime(last_cleanup)
+                    else:
+                        last_cleanup_dt = last_cleanup
+                    
+                    time_since_last_cleanup = (now - last_cleanup_dt).total_seconds()
+                    
+                    if time_since_last_cleanup >= self._cleanup_interval:
+                        should_cleanup = True
+                except:
+                    should_cleanup = True
+            
+            # 检查过期会话比例
+            if not should_cleanup and self._sessions:
+                # 快速检查过期比例（不遍历所有）
+                # 抽样检查前10个会话
+                sample_size = min(10, len(self._sessions))
+                expired_sample = 0
+                
+                for i, (sid, session) in enumerate(self._sessions.items()):
+                    if i >= sample_size:
+                        break
+                    if session.is_expired():
+                        expired_sample += 1
+                
+                expired_ratio = expired_sample / sample_size
+                if expired_ratio >= self._expired_ratio_threshold:
+                    should_cleanup = True
+            
+            # 执行清理
+            if should_cleanup:
+                cleaned_count = self._cleanup_expired_sessions()
+                cleanup_state["last_cleanup_time"] = datetime_to_iso(now)
+                return cleaned_count
+            
+            return 0
+    
+    def get_session_count(self) -> Dict[str, int]:
+        """
+        获取会话统计
+        
+        Returns:
+            包含会话数量统计的字典
+        """
+        total = len(self._sessions)
+        valid = 0
+        expired = 0
+        
+        for session in self._sessions.values():
+            if session.is_expired():
+                expired += 1
+            else:
+                valid += 1
+        
+        return {
+            "total": total,
+            "valid": valid,
+            "expired": expired
+        }
+    
+    def force_cleanup(self) -> int:
+        """
+        强制执行会话清理（用于管理界面）
+        
+        Returns:
+            清理的会话数量
+        """
+        return self._cleanup_expired_sessions()
     
     def _hash_password(self, password: str) -> str:
         """
-        对密码进行哈希处理
+        对密码进行哈希处理（使用安全的随机盐）
+        
+        优先使用bcrypt（需要bcrypt库），
+        否则使用PBKDF2+HMAC+SHA256（内置，不需要额外库）
         
         Args:
             password: 原始密码
             
         Returns:
-            哈希后的密码
+            哈希后的密码字符串，格式包含前缀和盐值
         """
-        # 使用SHA-256进行哈希
-        salt = "text_summarizer_salt_2024"
-        password_with_salt = password + salt
-        return hashlib.sha256(password_with_salt.encode('utf-8')).hexdigest()
+        password_bytes = password.encode('utf-8')
+        
+        # 优先使用bcrypt
+        if BCRYPT_AVAILABLE and SECURITY_CONFIG["password_hash"]["use_bcrypt"]:
+            # bcrypt自动处理盐值，返回的字符串包含salt和hash
+            # 使用固定的work factor = 12（安全性和性能的平衡）
+            hashed = bcrypt.hashpw(password_bytes, bcrypt.gensalt(rounds=12))
+            return hashed.decode('utf-8')
+        
+        # 回退到PBKDF2
+        return self._hash_password_pbkdf2(password)
+    
+    def _hash_password_pbkdf2(self, password: str) -> str:
+        """
+        使用PBKDF2进行密码哈希
+        
+        格式: $pbkdf2$迭代次数$盐(hex)$哈希(hex)
+        
+        Args:
+            password: 原始密码
+            
+        Returns:
+            格式化的哈希字符串
+        """
+        hash_config = SECURITY_CONFIG["password_hash"]
+        iterations = hash_config["pbkdf2_iterations"]
+        salt_bytes = hash_config["salt_bytes"]
+        hash_name = hash_config["hash_name"]
+        
+        # 生成随机盐
+        salt = secrets.token_bytes(salt_bytes)
+        
+        # 计算PBKDF2哈希
+        dk = hashlib.pbkdf2_hmac(
+            hash_name,
+            password.encode('utf-8'),
+            salt,
+            iterations
+        )
+        
+        # 转换为十六进制字符串
+        salt_hex = base64.b64encode(salt).decode('utf-8')
+        hash_hex = base64.b64encode(dk).decode('utf-8')
+        
+        # 组合成格式化字符串: $pbkdf2$迭代次数$盐$哈希
+        return f"{PREFIX_PBKDF2}{iterations}${salt_hex}${hash_hex}"
     
     def _verify_password(self, password: str, password_hash: str) -> bool:
         """
-        验证密码
+        验证密码（支持多种哈希格式，向后兼容）
+        
+        支持的格式:
+        1. bcrypt格式 ($2b$...) - 新格式，推荐
+        2. PBKDF2格式 ($pbkdf2$...) - 新格式
+        3. 旧SHA256格式（64个十六进制字符） - 向后兼容
         
         Args:
             password: 输入的密码
@@ -304,7 +588,106 @@ class UserManager:
         Returns:
             密码是否匹配
         """
-        return self._hash_password(password) == password_hash
+        if not password or not password_hash:
+            return False
+        
+        # 检查是否是bcrypt格式
+        if password_hash.startswith(PREFIX_BCRYPT):
+            if BCRYPT_AVAILABLE:
+                try:
+                    return bcrypt.checkpw(
+                        password.encode('utf-8'),
+                        password_hash.encode('utf-8')
+                    )
+                except Exception as e:
+                    print(f"bcrypt验证出错: {e}")
+                    return False
+            else:
+                print("错误: 密码使用bcrypt哈希，但bcrypt库未安装")
+                return False
+        
+        # 检查是否是PBKDF2格式
+        if password_hash.startswith(PREFIX_PBKDF2):
+            return self._verify_password_pbkdf2(password, password_hash)
+        
+        # 检查是否是旧SHA256格式（64个十六进制字符）
+        if len(password_hash) == 64 and all(c in '0123456789abcdefABCDEF' for c in password_hash):
+            # 旧格式: 使用固定盐的SHA256
+            # 为了向后兼容，我们仍然支持验证旧密码
+            old_salt = "text_summarizer_salt_2024"
+            password_with_salt = password + old_salt
+            old_hash = hashlib.sha256(password_with_salt.encode('utf-8')).hexdigest()
+            return old_hash == password_hash
+        
+        # 未知格式
+        print(f"警告: 未知的密码哈希格式")
+        return False
+    
+    def _verify_password_pbkdf2(self, password: str, password_hash: str) -> bool:
+        """
+        使用PBKDF2验证密码
+        
+        格式: $pbkdf2$迭代次数$盐(hex)$哈希(hex)
+        
+        Args:
+            password: 输入的密码
+            password_hash: 存储的PBKDF2哈希字符串
+            
+        Returns:
+            密码是否匹配
+        """
+        try:
+            # 解析格式
+            parts = password_hash.split('$')
+            # 格式: $pbkdf2$迭代次数$盐$哈希
+            # 所以parts = ['', 'pbkdf2', '迭代次数', '盐', '哈希']
+            
+            if len(parts) < 5:
+                return False
+            
+            iterations = int(parts[2])
+            salt_b64 = parts[3]
+            hash_b64 = parts[4]
+            
+            # 解码盐和哈希
+            salt = base64.b64decode(salt_b64)
+            stored_hash = base64.b64decode(hash_b64)
+            
+            # 使用相同参数重新计算哈希
+            hash_name = SECURITY_CONFIG["password_hash"]["hash_name"]
+            computed_hash = hashlib.pbkdf2_hmac(
+                hash_name,
+                password.encode('utf-8'),
+                salt,
+                iterations
+            )
+            
+            # 使用hmac.compare_digest避免时序攻击
+            return hmac.compare_digest(computed_hash, stored_hash)
+            
+        except Exception as e:
+            print(f"PBKDF2验证出错: {e}")
+            return False
+    
+    def needs_password_rehash(self, password_hash: str) -> bool:
+        """
+        检查密码哈希是否需要重新哈希（例如使用了旧的不安全方法）
+        
+        Args:
+            password_hash: 存储的密码哈希
+            
+        Returns:
+            是否需要重新哈希（用户下次登录时应该更新）
+        """
+        if not password_hash:
+            return True
+        
+        # 检查是否是新的安全格式
+        if password_hash.startswith(PREFIX_BCRYPT) or password_hash.startswith(PREFIX_PBKDF2):
+            return False
+        
+        # 旧格式需要重新哈希
+        return True
     
     def _generate_user_id(self) -> str:
         """
@@ -392,6 +775,11 @@ class UserManager:
     def _init_default_admin(self):
         """
         初始化默认管理员账户
+        
+        安全改进:
+        1. 从环境变量读取管理员密码
+        2. 如果密码为None或使用默认值，设置强制修改密码标志
+        3. 使用UTC时间
         """
         # 检查是否已存在管理员
         admin_exists = any(
@@ -402,26 +790,48 @@ class UserManager:
         if admin_exists:
             return
         
-        # 创建默认管理员
+        # 从配置获取默认管理员信息
         default_admin = USER_CONFIG["default_admin"]
+        username = default_admin["username"]
+        email = default_admin["email"]
+        
+        # 获取密码（从环境变量或生成随机临时密码）
+        password = default_admin.get("password")
+        
+        # 如果密码为None，检查配置是否要求强制修改
+        force_change = USER_CONFIG.get("force_change_admin_password_on_first_run", True)
+        
+        # 如果没有设置密码或密码是默认值"admin123"，生成随机密码
+        if password is None or password == "admin123":
+            # 生成安全的随机临时密码
+            password = self._generate_temp_password()
+            print(f"\n{'='*60}")
+            print("⚠️  安全提示: 使用了临时管理员密码")
+            print(f"{'='*60}")
+            print(f"用户名: {username}")
+            print(f"临时密码: {password}")
+            print(f"\n请在首次登录后立即修改密码！")
+            print(f"{'='*60}\n")
+            force_change = True
         
         # 检查用户名是否已存在
-        if default_admin["username"] in self._username_to_id:
+        if username in self._username_to_id:
             return
         
         user_id = self._generate_user_id()
-        now = datetime.now().isoformat()
+        now = datetime_to_iso(get_utc_now())
         
         admin_user = User(
             user_id=user_id,
-            username=default_admin["username"],
-            password_hash=self._hash_password(default_admin["password"]),
-            email=default_admin["email"],
+            username=username,
+            password_hash=self._hash_password(password),
+            email=email,
             role=Role.ADMIN.value,
             display_name="系统管理员",
             created_at=now,
             last_login="",
             is_active=True,
+            force_password_change=force_change,
             permissions=self.permission_manager.get_role_permissions(Role.ADMIN.value),
             settings={}
         )
@@ -430,7 +840,40 @@ class UserManager:
         self._username_to_id[admin_user.username] = user_id
         
         self._save_users()
-        print(f"已创建默认管理员账户: {default_admin['username']} / {default_admin['password']}")
+        print(f"已创建默认管理员账户: {username}")
+        if force_change:
+            print("⚠️  该账户需要在首次登录时修改密码")
+    
+    def _generate_temp_password(self, length: int = 16) -> str:
+        """
+        生成安全的临时密码
+        
+        Args:
+            length: 密码长度
+            
+        Returns:
+            随机生成的密码
+        """
+        import string
+        
+        # 密码字符集：大小写字母 + 数字
+        chars = string.ascii_letters + string.digits
+        
+        # 确保包含至少一个大写、一个小写、一个数字
+        password = [
+            secrets.choice(string.ascii_uppercase),
+            secrets.choice(string.ascii_lowercase),
+            secrets.choice(string.digits)
+        ]
+        
+        # 填充剩余字符
+        for _ in range(length - 3):
+            password.append(secrets.choice(chars))
+        
+        # 打乱顺序
+        secrets.SystemRandom().shuffle(password)
+        
+        return ''.join(password)
     
     def register(
         self,
@@ -495,7 +938,12 @@ class UserManager:
     
     def login(self, username: str, password: str) -> Optional[Session]:
         """
-        用户登录
+        用户登录（安全改进版本）
+        
+        安全改进:
+        1. 使用UTC时间
+        2. 检查并升级旧的密码哈希
+        3. 检查是否需要强制修改密码
         
         Args:
             username: 用户名
@@ -526,9 +974,16 @@ class UserManager:
             print("密码错误")
             return None
         
-        # 创建会话
+        # 安全改进1: 检查并升级旧的密码哈希
+        # 如果密码使用了旧的不安全哈希方法，在登录时自动升级
+        if self.needs_password_rehash(user.password_hash):
+            print(f"正在升级用户 '{username}' 的密码哈希为更安全的格式...")
+            user.password_hash = self._hash_password(password)
+            print(f"用户 '{username}' 的密码哈希已升级")
+        
+        # 安全改进2: 创建会话（使用UTC时间）
         session_id = self._generate_session_id()
-        now = datetime.now()
+        now = get_utc_now()
         expires_at = now + timedelta(seconds=AUTH_CONFIG["session_timeout"])
         
         session = Session(
@@ -536,19 +991,83 @@ class UserManager:
             user_id=user_id,
             username=user.username,
             role=user.role,
-            created_at=now.isoformat(),
-            expires_at=expires_at.isoformat(),
+            created_at=datetime_to_iso(now),
+            expires_at=datetime_to_iso(expires_at),
             is_valid=True
         )
         
-        # 更新用户最后登录时间
-        user.last_login = now.isoformat()
+        # 更新用户最后登录时间（UTC时间）
+        user.last_login = datetime_to_iso(now)
         
         # 保存会话
         self._sessions[session_id] = session
         self._save_users()
         
+        # 安全改进3: 检查是否需要强制修改密码
+        if user.force_password_change:
+            print(f"⚠️  用户 '{username}' 需要修改密码")
+        
         return session
+    
+    def force_change_password(self, user_id: str, old_password: str, new_password: str) -> bool:
+        """
+        强制修改密码（用于首次登录或密码过期）
+        
+        Args:
+            user_id: 用户ID
+            old_password: 旧密码
+            new_password: 新密码
+            
+        Returns:
+            是否成功
+        """
+        if user_id not in self._users:
+            return False
+        
+        user = self._users[user_id]
+        
+        # 验证旧密码
+        if not self._verify_password(old_password, user.password_hash):
+            print("旧密码错误")
+            return False
+        
+        # 验证新密码强度
+        if not self._is_strong_password(new_password):
+            print("新密码强度不够")
+            return False
+        
+        # 更新密码
+        user.password_hash = self._hash_password(new_password)
+        user.force_password_change = False  # 清除强制修改标志
+        
+        self._save_users()
+        
+        print(f"用户 '{user.username}' 的密码已更新，强制修改标志已清除")
+        return True
+    
+    def _is_strong_password(self, password: str) -> bool:
+        """
+        检查密码强度
+        
+        Args:
+            password: 密码
+            
+        Returns:
+            是否足够安全
+        """
+        # 基本长度要求
+        if not password or len(password) < 8:
+            return False
+        
+        # 检查是否包含大小写字母、数字
+        has_upper = any(c.isupper() for c in password)
+        has_lower = any(c.islower() for c in password)
+        has_digit = any(c.isdigit() for c in password)
+        
+        # 至少满足3种中的2种
+        strength_score = sum([has_upper, has_lower, has_digit])
+        
+        return strength_score >= 2
     
     def logout(self, session_id: str) -> bool:
         """
@@ -572,12 +1091,26 @@ class UserManager:
         """
         验证会话并获取用户
         
+        安全改进:
+        1. 在每次验证时检查是否需要清理过期会话
+        2. 确保线程安全
+        
         Args:
             session_id: 会话ID
             
         Returns:
             会话有效返回用户对象，否则返回None
         """
+        # 安全改进: 在每次验证时检查是否需要清理过期会话
+        # 这确保在Streamlit等环境中也能定期清理
+        if self._enable_cleanup:
+            # 我们使用 try-except 来确保即使清理出错也不影响验证
+            try:
+                self._cleanup_expired_sessions_if_needed()
+            except Exception as e:
+                # 静默处理清理错误
+                pass
+        
         if not session_id or session_id not in self._sessions:
             return None
         
